@@ -724,4 +724,6 @@ Production replacement points:
 
 Copy `backend/.env.example` to `backend/.env` and set independent random values for `SESSION_SECRET` and `INTERNAL_API_KEY` (each at least 32 characters). Keep `COOKIE_SECURE=true` behind HTTPS. For local HTTP development only, set both `APP_ENV=development` and `COOKIE_SECURE=false`. Do not commit the real environment file.
 
+Login and signup attempts are rate-limited per client IP (12 login attempts and 5 signup attempts per 10-minute window); the limiter is stored in the application database so it is shared across workers. Configure the ASGI server's trusted proxy handling correctly so `request.client.host` represents the actual client IP.
+
 Paid subscription checkout is intentionally disabled until a payment provider and server-side verified webhook are integrated. The API returns HTTP 503 for paid checkout attempts; administrators can still manage subscriptions through the protected admin endpoint.
