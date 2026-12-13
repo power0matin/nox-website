@@ -1,3 +1,4 @@
+import hmac
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -333,7 +334,7 @@ def get_current_admin(user: User = Depends(get_current_user)) -> User:
 def verify_internal_key(request: Request):
     api_key = request.headers.get("X-Internal-API-Key")
 
-    if api_key != INTERNAL_API_KEY:
+    if not api_key or not hmac.compare_digest(api_key, INTERNAL_API_KEY):
         raise HTTPException(status_code=403, detail="Internal API key invalid.")
 
 
