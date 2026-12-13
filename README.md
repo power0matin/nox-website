@@ -718,3 +718,10 @@ Production replacement points:
 <p align="center">
   Created by <a href="https://github.com/power0matin">power0matin</a>
 </p>
+
+
+### Backend security configuration
+
+Copy `backend/.env.example` to `backend/.env` and set independent random values for `SESSION_SECRET` and `INTERNAL_API_KEY` (each at least 32 characters). Keep `COOKIE_SECURE=true` behind HTTPS. For local HTTP development only, set both `APP_ENV=development` and `COOKIE_SECURE=false`. Do not commit the real environment file.
+
+Paid subscription checkout is intentionally disabled until a payment provider and server-side verified webhook are integrated. The API returns HTTP 503 for paid checkout attempts; administrators can still manage subscriptions through the protected admin endpoint.
