@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import os
 import uuid
@@ -277,8 +278,11 @@ def auth_response(user: User):
     }
 
 
-def set_session_cookie(response: Response, user_id: str):
-    token = signer.dumps({"user_id": user_id})
+def set_session_cookie(response: Response, user: User):
+    session_fingerprint = hashlib.sha256(user.password_hash.encode("utf-8")).hexdigest()
+    token = signer.dumps(
+        {"user_id": user.id, "session_fingerprint": session_fingerprint}
+    )
 
     response.set_cookie(
         key="nox_session",
@@ -315,6 +319,13 @@ def get_current_user(
 
     if not user:
         raise HTTPException(status_code=401, detail="کاربر پیدا نشد.")
+
+    session_fingerprint = payload.get("session_fingerprint")
+    expected_fingerprint = hashlib.sha256(user.password_hash.encode("utf-8")).hexdigest()
+    if not isinstance(session_fingerprint, str) or not hmac.compare_digest(
+        session_fingerprint, expected_fingerprint
+    ):
+        raise HTTPException(status_code=401, detail="نشست کاربری منقضی شده است.")
 
     if user.is_banned == "true":
         raise HTTPException(status_code=403, detail="حساب شما مسدود شده است.")
@@ -376,7 +387,7 @@ def signup(
     db.commit()
     db.refresh(user)
 
-    set_session_cookie(response, user.id)
+    set_session_cookie(response, user)
 
     return auth_response(user)
 
@@ -444,6 +455,7 @@ def update_me(
 @app.patch("/api/me/password")
 def change_password(
     payload: ChangePasswordPayload,
+    response: Response,
     user: User = Depends(get_current_user),
     db: Session = Depends(db_session),
 ):
@@ -459,6 +471,7 @@ def change_password(
     user.password_hash = argon2.hash(payload.new_password)
 
     db.commit()
+    set_session_cookie(response, user)
 
     return {
         "ok": True,
