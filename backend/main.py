@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -11,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from passlib.hash import argon2
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import DateTime, ForeignKey, String, create_engine, select
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, create_engine, delete, func, select
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -106,6 +107,20 @@ class Subscription(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="subscription")
+
+
+class AuthAttempt(Base):
+    __tablename__ = "auth_attempts"
+    __table_args__ = (
+        Index("ix_auth_attempts_ip_endpoint_time", "ip_address", "endpoint", "attempted_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ip_address: Mapped[str] = mapped_column(String(64), nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
 
 
 class AuthPayload(BaseModel):
@@ -349,12 +364,55 @@ def verify_internal_key(request: Request):
         raise HTTPException(status_code=403, detail="Internal API key invalid.")
 
 
+_last_auth_cleanup = 0.0
+
+
+def enforce_auth_rate_limit(request: Request, db: Session, endpoint: str) -> None:
+    global _last_auth_cleanup
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = utc_now()
+    window_start = now - timedelta(minutes=10)
+    limits = {"login": 12, "signup": 5}
+    limit = limits[endpoint]
+
+    count = db.scalar(
+        select(func.count(AuthAttempt.id)).where(
+            AuthAttempt.ip_address == client_ip,
+            AuthAttempt.endpoint == endpoint,
+            AuthAttempt.attempted_at >= window_start,
+        )
+    ) or 0
+
+    if count >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail="تعداد درخواست‌ها بیش از حد مجاز است. چند دقیقه بعد دوباره تلاش کنید.",
+            headers={"Retry-After": "600"},
+        )
+
+    db.add(AuthAttempt(ip_address=client_ip, endpoint=endpoint, attempted_at=now))
+    db.commit()
+
+    # Keep the persistent limiter bounded without a separate scheduler.
+    if time.monotonic() - _last_auth_cleanup >= 600:
+        db.execute(
+            delete(AuthAttempt).where(
+                AuthAttempt.attempted_at < now - timedelta(hours=1)
+            )
+        )
+        db.commit()
+        _last_auth_cleanup = time.monotonic()
+
+
 @app.post("/api/auth/signup")
 def signup(
     payload: SignupPayload,
+    request: Request,
     response: Response,
     db: Session = Depends(db_session),
 ):
+    enforce_auth_rate_limit(request, db, "signup")
     email = normalize_email(payload.email)
 
     existing = db.scalar(select(User).where(User.email == email))
@@ -395,9 +453,11 @@ def signup(
 @app.post("/api/auth/login")
 def login(
     payload: AuthPayload,
+    request: Request,
     response: Response,
     db: Session = Depends(db_session),
 ):
+    enforce_auth_rate_limit(request, db, "login")
     email = normalize_email(payload.email)
 
     user = db.scalar(select(User).where(User.email == email))
