@@ -410,7 +410,7 @@ def login(
 
     ensure_subscription(user, db)
 
-    set_session_cookie(response, user.id)
+    set_session_cookie(response, user)
 
     return auth_response(user)
 
