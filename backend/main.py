@@ -1,4 +1,7 @@
+import hashlib
+import hmac
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -6,10 +9,10 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from itsdangerous import BadSignature, URLSafeSerializer
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from passlib.hash import argon2
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import DateTime, ForeignKey, String, create_engine, select
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, create_engine, delete, func, select
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -22,10 +25,20 @@ from sqlalchemy.orm import (
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-SESSION_SECRET = os.getenv("SESSION_SECRET", "dev-secret")
-INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "dev-internal-key")
+SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "").strip()
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
-COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30
+
+if len(SESSION_SECRET) < 32:
+    raise RuntimeError("SESSION_SECRET must be set to a random value of at least 32 characters")
+
+if len(INTERNAL_API_KEY) < 32:
+    raise RuntimeError("INTERNAL_API_KEY must be set to a random value of at least 32 characters")
+
+if not COOKIE_SECURE and os.getenv("APP_ENV", "production").lower() != "development":
+    raise RuntimeError("COOKIE_SECURE=false is only allowed when APP_ENV=development")
 
 FRONTEND_ORIGINS = [
     "http://127.0.0.1:5500",
@@ -48,7 +61,7 @@ engine = create_engine(
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
-signer = URLSafeSerializer(SESSION_SECRET, salt="nox-session")
+signer = URLSafeTimedSerializer(SESSION_SECRET, salt="nox-session")
 
 
 class Base(DeclarativeBase):
@@ -94,6 +107,20 @@ class Subscription(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="subscription")
+
+
+class AuthAttempt(Base):
+    __tablename__ = "auth_attempts"
+    __table_args__ = (
+        Index("ix_auth_attempts_ip_endpoint_time", "ip_address", "endpoint", "attempted_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ip_address: Mapped[str] = mapped_column(String(64), nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
 
 
 class AuthPayload(BaseModel):
@@ -266,8 +293,11 @@ def auth_response(user: User):
     }
 
 
-def set_session_cookie(response: Response, user_id: str):
-    token = signer.dumps({"user_id": user_id})
+def set_session_cookie(response: Response, user: User):
+    session_fingerprint = hashlib.sha256(user.password_hash.encode("utf-8")).hexdigest()
+    token = signer.dumps(
+        {"user_id": user.id, "session_fingerprint": session_fingerprint}
+    )
 
     response.set_cookie(
         key="nox_session",
@@ -294,7 +324,7 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="وارد حساب نشده‌اید.")
 
     try:
-        payload = signer.loads(token)
+        payload = signer.loads(token, max_age=SESSION_MAX_AGE_SECONDS)
     except BadSignature:
         raise HTTPException(status_code=401, detail="نشست کاربری معتبر نیست.")
 
@@ -304,6 +334,13 @@ def get_current_user(
 
     if not user:
         raise HTTPException(status_code=401, detail="کاربر پیدا نشد.")
+
+    session_fingerprint = payload.get("session_fingerprint")
+    expected_fingerprint = hashlib.sha256(user.password_hash.encode("utf-8")).hexdigest()
+    if not isinstance(session_fingerprint, str) or not hmac.compare_digest(
+        session_fingerprint, expected_fingerprint
+    ):
+        raise HTTPException(status_code=401, detail="نشست کاربری منقضی شده است.")
 
     if user.is_banned == "true":
         raise HTTPException(status_code=403, detail="حساب شما مسدود شده است.")
@@ -323,16 +360,59 @@ def get_current_admin(user: User = Depends(get_current_user)) -> User:
 def verify_internal_key(request: Request):
     api_key = request.headers.get("X-Internal-API-Key")
 
-    if api_key != INTERNAL_API_KEY:
+    if not api_key or not hmac.compare_digest(api_key, INTERNAL_API_KEY):
         raise HTTPException(status_code=403, detail="Internal API key invalid.")
+
+
+_last_auth_cleanup = 0.0
+
+
+def enforce_auth_rate_limit(request: Request, db: Session, endpoint: str) -> None:
+    global _last_auth_cleanup
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = utc_now()
+    window_start = now - timedelta(minutes=10)
+    limits = {"login": 12, "signup": 5}
+    limit = limits[endpoint]
+
+    count = db.scalar(
+        select(func.count(AuthAttempt.id)).where(
+            AuthAttempt.ip_address == client_ip,
+            AuthAttempt.endpoint == endpoint,
+            AuthAttempt.attempted_at >= window_start,
+        )
+    ) or 0
+
+    if count >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail="تعداد درخواست‌ها بیش از حد مجاز است. چند دقیقه بعد دوباره تلاش کنید.",
+            headers={"Retry-After": "600"},
+        )
+
+    db.add(AuthAttempt(ip_address=client_ip, endpoint=endpoint, attempted_at=now))
+    db.commit()
+
+    # Keep the persistent limiter bounded without a separate scheduler.
+    if time.monotonic() - _last_auth_cleanup >= 600:
+        db.execute(
+            delete(AuthAttempt).where(
+                AuthAttempt.attempted_at < now - timedelta(hours=1)
+            )
+        )
+        db.commit()
+        _last_auth_cleanup = time.monotonic()
 
 
 @app.post("/api/auth/signup")
 def signup(
     payload: SignupPayload,
+    request: Request,
     response: Response,
     db: Session = Depends(db_session),
 ):
+    enforce_auth_rate_limit(request, db, "signup")
     email = normalize_email(payload.email)
 
     existing = db.scalar(select(User).where(User.email == email))
@@ -365,7 +445,7 @@ def signup(
     db.commit()
     db.refresh(user)
 
-    set_session_cookie(response, user.id)
+    set_session_cookie(response, user)
 
     return auth_response(user)
 
@@ -373,9 +453,11 @@ def signup(
 @app.post("/api/auth/login")
 def login(
     payload: AuthPayload,
+    request: Request,
     response: Response,
     db: Session = Depends(db_session),
 ):
+    enforce_auth_rate_limit(request, db, "login")
     email = normalize_email(payload.email)
 
     user = db.scalar(select(User).where(User.email == email))
@@ -388,7 +470,7 @@ def login(
 
     ensure_subscription(user, db)
 
-    set_session_cookie(response, user.id)
+    set_session_cookie(response, user)
 
     return auth_response(user)
 
@@ -433,6 +515,7 @@ def update_me(
 @app.patch("/api/me/password")
 def change_password(
     payload: ChangePasswordPayload,
+    response: Response,
     user: User = Depends(get_current_user),
     db: Session = Depends(db_session),
 ):
@@ -448,6 +531,7 @@ def change_password(
     user.password_hash = argon2.hash(payload.new_password)
 
     db.commit()
+    set_session_cookie(response, user)
 
     return {
         "ok": True,
@@ -490,20 +574,12 @@ def create_checkout(
             "subscription": public_subscription(user.subscription),
         }
 
-    # Temporary testing mode:
-    # This directly activates Priority / Elite without real payment.
-    # Good for local testing only. Do not use this for real paid production.
-    user.subscription.plan = payload.plan
-    user.subscription.status = "active"
-    user.subscription.updated_at = now
-    user.subscription.current_period_end = now + timedelta(days=30)
-
-    db.commit()
-    db.refresh(user)
-
-    return {
-        "subscription": public_subscription(user.subscription),
-    }
+    # Paid plans must only be activated by a verified payment-provider webhook.
+    # Until a provider is configured, fail closed instead of granting entitlements.
+    raise HTTPException(
+        status_code=503,
+        detail="پرداخت آنلاین هنوز فعال نشده است.",
+    )
 
 
 @app.get("/api/admin/users")
