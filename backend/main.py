@@ -6,7 +6,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from itsdangerous import BadSignature, URLSafeSerializer
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from passlib.hash import argon2
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import DateTime, ForeignKey, String, create_engine, select
@@ -22,10 +22,20 @@ from sqlalchemy.orm import (
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-SESSION_SECRET = os.getenv("SESSION_SECRET", "dev-secret")
-INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "dev-internal-key")
+SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "").strip()
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
-COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30
+
+if len(SESSION_SECRET) < 32:
+    raise RuntimeError("SESSION_SECRET must be set to a random value of at least 32 characters")
+
+if len(INTERNAL_API_KEY) < 32:
+    raise RuntimeError("INTERNAL_API_KEY must be set to a random value of at least 32 characters")
+
+if not COOKIE_SECURE and os.getenv("APP_ENV", "production").lower() != "development":
+    raise RuntimeError("COOKIE_SECURE=false is only allowed when APP_ENV=development")
 
 FRONTEND_ORIGINS = [
     "http://127.0.0.1:5500",
@@ -48,7 +58,7 @@ engine = create_engine(
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
-signer = URLSafeSerializer(SESSION_SECRET, salt="nox-session")
+signer = URLSafeTimedSerializer(SESSION_SECRET, salt="nox-session")
 
 
 class Base(DeclarativeBase):
@@ -294,7 +304,7 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="وارد حساب نشده‌اید.")
 
     try:
-        payload = signer.loads(token)
+        payload = signer.loads(token, max_age=SESSION_MAX_AGE_SECONDS)
     except BadSignature:
         raise HTTPException(status_code=401, detail="نشست کاربری معتبر نیست.")
 
@@ -490,20 +500,12 @@ def create_checkout(
             "subscription": public_subscription(user.subscription),
         }
 
-    # Temporary testing mode:
-    # This directly activates Priority / Elite without real payment.
-    # Good for local testing only. Do not use this for real paid production.
-    user.subscription.plan = payload.plan
-    user.subscription.status = "active"
-    user.subscription.updated_at = now
-    user.subscription.current_period_end = now + timedelta(days=30)
-
-    db.commit()
-    db.refresh(user)
-
-    return {
-        "subscription": public_subscription(user.subscription),
-    }
+    # Paid plans must only be activated by a verified payment-provider webhook.
+    # Until a provider is configured, fail closed instead of granting entitlements.
+    raise HTTPException(
+        status_code=503,
+        detail="پرداخت آنلاین هنوز فعال نشده است.",
+    )
 
 
 @app.get("/api/admin/users")
